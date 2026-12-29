@@ -53,19 +53,31 @@ impl MimeType {
 
   /// parse a URI suffix to convert text/plain mimeType to their actual web compatible mimeType with specified fallback for unknown file extensions.
   pub fn parse_from_uri_with_fallback(uri: &str, fallback: MimeType) -> MimeType {
-    let suffix = uri.split('.').next_back().map(str::to_ascii_lowercase);
+    let suffix = Self::uri_extension(uri).map(str::to_ascii_lowercase);
     Self::from_suffix(suffix.as_deref(), fallback)
   }
 
-  /// map a lowercase URI suffix to a mime type with specified fallback for unknown file extensions.
+  /// extract the file extension from a URI path, ignoring any query string or fragment.
+  fn uri_extension(uri: &str) -> Option<&str> {
+    let path = match memchr::memchr2(b'?', b'#', uri.as_bytes()) {
+      Some(end) => &uri[..end],
+      None => uri,
+    };
+    let file_name = match memchr::memrchr2(b'/', b'\\', path.as_bytes()) {
+      Some(sep) => &path[sep + 1..],
+      None => path,
+    };
+    let (stem, ext) = file_name.rsplit_once('.')?;
+    (!stem.is_empty()).then_some(ext)
+  }
+
+  /// map a lowercase URI suffix to a mime type with specified fallback for unknown or missing file extensions.
   fn from_suffix(suffix: Option<&str>, fallback: MimeType) -> MimeType {
     match suffix {
       Some("bin") => Self::OctetStream,
       // Assume HTML when a TLD is found for eg. `wry:://tauri.app` | `wry://hello.com`
       Some(suffix) => Self::from_known_extension(suffix).unwrap_or(fallback),
-      // using octet stream according to this:
-      // <https://developer.mozilla.org/en-US/docs/Web/HTTP/Basics_of_HTTP/MIME_types/Common_types>
-      None => Self::OctetStream,
+      None => fallback,
     }
   }
 
@@ -109,7 +121,7 @@ impl MimeType {
   }
   /// get the mimetype from the URI extension for text types, otherwise infer it from content (or) URI with specified fallback.
   pub fn parse_with_fallback(content: &[u8], uri: &str, fallback: MimeType) -> String {
-    let suffix = uri.split('.').next_back().map(str::to_ascii_lowercase);
+    let suffix = Self::uri_extension(uri).map(str::to_ascii_lowercase);
     if let Some(mime) = suffix.as_deref().and_then(Self::from_known_extension) {
       if mime.is_text() {
         return mime.to_string();
@@ -222,5 +234,165 @@ mod tests {
       MimeType::parse(b"\0asm\x01\0\0\0", "/app.wasm"),
       "application/wasm"
     );
+  }
+
+  #[test]
+  fn should_ignore_query_and_fragment_in_uri() {
+    assert_eq!(
+      MimeType::parse_from_uri("/app.js?v=1#main").to_string(),
+      "text/javascript"
+    );
+    assert_eq!(
+      MimeType::parse_from_uri("/app.js?v=1").to_string(),
+      "text/javascript"
+    );
+    assert_eq!(
+      MimeType::parse_from_uri("/app.js#main").to_string(),
+      "text/javascript"
+    );
+    assert_eq!(
+      MimeType::parse_from_uri("/app.js#top?v=1").to_string(),
+      "text/javascript"
+    );
+    assert_eq!(
+      MimeType::parse_from_uri("/app.js?redirect=/home").to_string(),
+      "text/javascript"
+    );
+    assert_eq!(
+      MimeType::parse_from_uri("/app.js#/dashboard").to_string(),
+      "text/javascript"
+    );
+    assert_eq!(
+      MimeType::parse_from_uri("/app.js?dir=a\\b").to_string(),
+      "text/javascript"
+    );
+    assert_eq!(
+      MimeType::parse_from_uri("https://example.com/style.CSS?hash=abc").to_string(),
+      "text/css"
+    );
+    assert_eq!(
+      MimeType::parse_from_uri("https://example.com/file.BIN?download=1").to_string(),
+      "application/octet-stream"
+    );
+    assert_eq!(
+      MimeType::parse(b"<?xml version=\"1.0\"?><svg></svg>", "/logo.svg?raw=1"),
+      "image/svg+xml"
+    );
+    assert_eq!(
+      MimeType::parse_from_uri("https://example.com/page.html?ref=foo.js").to_string(),
+      "text/html"
+    );
+    assert_eq!(
+      MimeType::parse_from_uri("https://example.com/page?file=foo.js").to_string(),
+      "text/html"
+    );
+    assert_eq!(
+      MimeType::parse_from_uri("https://example.com/page#section.css").to_string(),
+      "text/html"
+    );
+    assert_eq!(
+      MimeType::parse_from_uri_with_fallback(
+        "https://example.com/index.html#top",
+        MimeType::OctetStream
+      )
+      .to_string(),
+      "text/html"
+    );
+  }
+
+  #[test]
+  fn should_not_match_dotless_names_or_dotfiles_as_extensions() {
+    let html = b"<!DOCTYPE html><html></html>";
+    for name in [
+      "js", "JS", "css", "mjs", "txt", "csv", "svg", "json", "jsonld", "html", "ico", "mp4", "rtf",
+      "bin", "BIN",
+    ] {
+      assert_eq!(
+        MimeType::parse(html, name),
+        "text/html",
+        "unexpected mime for dotless route `{name}`"
+      );
+      assert_eq!(
+        MimeType::parse_with_fallback(html, name, MimeType::OctetStream),
+        "text/html",
+        "unexpected mime with octet-stream fallback for `{name}`"
+      );
+      assert_eq!(
+        MimeType::parse_from_uri_with_fallback(name, MimeType::OctetStream).to_string(),
+        "application/octet-stream",
+        "dotless `{name}` should use fallback"
+      );
+    }
+
+    assert_eq!(MimeType::parse_from_uri("js").to_string(), "text/html");
+    assert_eq!(MimeType::parse_from_uri("css").to_string(), "text/html");
+    assert_eq!(MimeType::parse_from_uri("bin").to_string(), "text/html");
+    assert_eq!(
+      MimeType::parse_from_uri_with_fallback("about", MimeType::Txt).to_string(),
+      "text/plain"
+    );
+    assert_eq!(
+      MimeType::parse_from_uri("tauri://localhost").to_string(),
+      "text/html"
+    );
+    assert_eq!(MimeType::parse_from_uri("").to_string(), "text/html");
+    assert_eq!(MimeType::parse_from_uri("/").to_string(), "text/html");
+    assert_eq!(
+      MimeType::parse_from_uri_with_fallback("/assets/v1.0/css", MimeType::OctetStream).to_string(),
+      "application/octet-stream"
+    );
+    assert_eq!(
+      MimeType::parse_from_uri_with_fallback("/assets/foo.js/", MimeType::OctetStream).to_string(),
+      "application/octet-stream"
+    );
+    assert_eq!(
+      MimeType::parse_from_uri("C:\\dir\\app.js").to_string(),
+      "text/javascript"
+    );
+    assert_eq!(
+      MimeType::parse_from_uri_with_fallback("C:\\dir.v1\\js", MimeType::OctetStream).to_string(),
+      "application/octet-stream"
+    );
+    assert_eq!(
+      MimeType::parse_from_uri_with_fallback("C:\\dir\\.js", MimeType::OctetStream).to_string(),
+      "application/octet-stream"
+    );
+    assert_eq!(
+      MimeType::parse_from_uri_with_fallback(".js", MimeType::OctetStream).to_string(),
+      "application/octet-stream"
+    );
+    assert_eq!(
+      MimeType::parse_from_uri_with_fallback("/dir/.js", MimeType::OctetStream).to_string(),
+      "application/octet-stream"
+    );
+    assert_eq!(
+      MimeType::parse_from_uri(".env.json").to_string(),
+      "application/json"
+    );
+    assert_eq!(
+      MimeType::parse_from_uri("..js").to_string(),
+      "text/javascript"
+    );
+    assert_eq!(
+      MimeType::parse_from_uri_with_fallback("file.", MimeType::OctetStream).to_string(),
+      "application/octet-stream"
+    );
+    assert_eq!(
+      MimeType::parse_from_uri_with_fallback("foo.js.", MimeType::OctetStream).to_string(),
+      "application/octet-stream"
+    );
+    assert_eq!(
+      MimeType::parse_from_uri_with_fallback("foo.js.a", MimeType::OctetStream).to_string(),
+      "application/octet-stream"
+    );
+    assert_eq!(
+      MimeType::parse_from_uri("assets/页面.css").to_string(),
+      "text/css"
+    );
+    assert_eq!(
+      MimeType::parse(b"raw opaque bytes", "data.bin"),
+      "application/octet-stream"
+    );
+    assert_eq!(MimeType::parse(b"%PDF-1.7", "data.bin"), "application/pdf");
   }
 }
