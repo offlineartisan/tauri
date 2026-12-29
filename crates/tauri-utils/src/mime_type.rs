@@ -7,6 +7,7 @@
 use std::fmt;
 
 const MIMETYPE_PLAIN: &str = "text/plain";
+const MAX_KNOWN_EXT_LEN: usize = 6; // "jsonld"
 
 /// [Web Compatible MimeTypes](https://developer.mozilla.org/en-US/docs/Web/HTTP/Basics_of_HTTP/MIME_types#important_mime_types_for_web_developers)
 #[allow(missing_docs)]
@@ -27,7 +28,13 @@ pub enum MimeType {
 
 impl std::fmt::Display for MimeType {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    let mime = match self {
+    f.write_str(self.as_str())
+  }
+}
+
+impl MimeType {
+  fn as_str(&self) -> &'static str {
+    match self {
       MimeType::Css => "text/css",
       MimeType::Csv => "text/csv",
       MimeType::Html => "text/html",
@@ -40,12 +47,9 @@ impl std::fmt::Display for MimeType {
       MimeType::Rtf => "application/rtf",
       MimeType::Svg => "image/svg+xml",
       MimeType::Txt => MIMETYPE_PLAIN,
-    };
-    write!(f, "{mime}")
+    }
   }
-}
 
-impl MimeType {
   /// parse a URI suffix to convert text/plain mimeType to their actual web compatible mimeType.
   pub fn parse_from_uri(uri: &str) -> MimeType {
     Self::parse_from_uri_with_fallback(uri, Self::Html)
@@ -53,48 +57,68 @@ impl MimeType {
 
   /// parse a URI suffix to convert text/plain mimeType to their actual web compatible mimeType with specified fallback for unknown file extensions.
   pub fn parse_from_uri_with_fallback(uri: &str, fallback: MimeType) -> MimeType {
-    let suffix = Self::uri_extension(uri).map(str::to_ascii_lowercase);
-    Self::from_suffix(suffix.as_deref(), fallback)
+    Self::uri_known_extension(uri).unwrap_or(fallback)
   }
 
-  /// extract the file extension from a URI path, ignoring any query string or fragment.
-  fn uri_extension(uri: &str) -> Option<&str> {
-    let path = match memchr::memchr2(b'?', b'#', uri.as_bytes()) {
-      Some(end) => &uri[..end],
-      None => uri,
-    };
-    let file_name = match memchr::memrchr2(b'/', b'\\', path.as_bytes()) {
-      Some(sep) => &path[sep + 1..],
-      None => path,
-    };
-    let (stem, ext) = file_name.rsplit_once('.')?;
-    (!stem.is_empty()).then_some(ext)
-  }
-
-  /// map a lowercase URI suffix to a mime type with specified fallback for unknown or missing file extensions.
-  fn from_suffix(suffix: Option<&str>, fallback: MimeType) -> MimeType {
-    match suffix {
-      Some("bin") => Self::OctetStream,
-      // Assume HTML when a TLD is found for eg. `wry:://tauri.app` | `wry://hello.com`
-      Some(suffix) => Self::from_known_extension(suffix).unwrap_or(fallback),
-      None => fallback,
+  /// resolve a known extension directly from a URI path without allocating, ignoring query strings and fragments.
+  fn uri_known_extension(uri: &str) -> Option<MimeType> {
+    let bytes = uri.as_bytes();
+    let path_end = memchr::memchr2(b'?', b'#', bytes).unwrap_or(bytes.len());
+    let path = &bytes[..path_end];
+    // Every known extension is 2..=6 ASCII bytes, so a `.` earlier than 7 bytes from the end cannot match.
+    // Any slice crossing `/` or `\` is also rejected by `from_known_extension`, because known extensions contain only ASCII letters and digits.
+    let start = path.len().saturating_sub(MAX_KNOWN_EXT_LEN + 1);
+    let mut i = path.len();
+    while i > start {
+      i -= 1;
+      if path[i] == b'.' {
+        if i == 0 || matches!(path[i - 1], b'/' | b'\\') {
+          return None;
+        }
+        return Self::from_known_extension(&path[i + 1..]);
+      }
     }
+    None
   }
 
-  /// map a lowercase file extension to a mime type, `None` when it's unknown (or `bin`).
-  fn from_known_extension(suffix: &str) -> Option<MimeType> {
-    let mime = match suffix {
-      "css" | "less" | "sass" | "styl" => Self::Css,
-      "csv" => Self::Csv,
-      "html" => Self::Html,
-      "ico" => Self::Ico,
-      "js" | "mjs" => Self::Js,
-      "json" => Self::Json,
-      "jsonld" => Self::Jsonld,
-      "mp4" => Self::Mp4,
-      "rtf" => Self::Rtf,
-      "svg" => Self::Svg,
-      "txt" => Self::Txt,
+  /// map a file extension slice (ASCII case-insensitively) to a known mime type without allocating.
+  fn from_known_extension(suffix: &[u8]) -> Option<MimeType> {
+    let mime = match suffix.len() {
+      2 if suffix.eq_ignore_ascii_case(b"js") => Self::Js,
+      3 => {
+        let lower = [
+          suffix[0].to_ascii_lowercase(),
+          suffix[1].to_ascii_lowercase(),
+          suffix[2].to_ascii_lowercase(),
+        ];
+        match &lower {
+          b"bin" => Self::OctetStream,
+          b"css" => Self::Css,
+          b"csv" => Self::Csv,
+          b"ico" => Self::Ico,
+          b"mjs" => Self::Js,
+          b"mp4" => Self::Mp4,
+          b"rtf" => Self::Rtf,
+          b"svg" => Self::Svg,
+          b"txt" => Self::Txt,
+          _ => return None,
+        }
+      }
+      4 => {
+        let lower = [
+          suffix[0].to_ascii_lowercase(),
+          suffix[1].to_ascii_lowercase(),
+          suffix[2].to_ascii_lowercase(),
+          suffix[3].to_ascii_lowercase(),
+        ];
+        match &lower {
+          b"html" => Self::Html,
+          b"json" => Self::Json,
+          b"less" | b"sass" | b"styl" => Self::Css,
+          _ => return None,
+        }
+      }
+      6 if suffix.eq_ignore_ascii_case(b"jsonld") => Self::Jsonld,
       _ => return None,
     };
     Some(mime)
@@ -121,16 +145,16 @@ impl MimeType {
   }
   /// get the mimetype from the URI extension for text types, otherwise infer it from content (or) URI with specified fallback.
   pub fn parse_with_fallback(content: &[u8], uri: &str, fallback: MimeType) -> String {
-    let suffix = Self::uri_extension(uri).map(str::to_ascii_lowercase);
-    if let Some(mime) = suffix.as_deref().and_then(Self::from_known_extension) {
+    let known = Self::uri_known_extension(uri);
+    if let Some(ref mime) = known {
       if mime.is_text() {
-        return mime.to_string();
+        return mime.as_str().to_owned();
       }
     }
 
     match infer::get(content).map(|info| info.mime_type()) {
-      Some(mime) if mime != MIMETYPE_PLAIN => mime.to_string(),
-      _ => Self::from_suffix(suffix.as_deref(), fallback).to_string(),
+      Some(mime) if mime != MIMETYPE_PLAIN => mime.to_owned(),
+      _ => known.unwrap_or(fallback).as_str().to_owned(),
     }
   }
 }
@@ -394,5 +418,51 @@ mod tests {
       "application/octet-stream"
     );
     assert_eq!(MimeType::parse(b"%PDF-1.7", "data.bin"), "application/pdf");
+  }
+
+  #[test]
+  fn should_match_all_known_extensions_and_boundaries_case_insensitively() {
+    for (uri, expected) in [
+      ("a.js", "text/javascript"),
+      ("a.JS", "text/javascript"),
+      ("a.mjs", "text/javascript"),
+      ("a.MJS", "text/javascript"),
+      ("a.css", "text/css"),
+      ("a.LESS", "text/css"),
+      ("a.SaSs", "text/css"),
+      ("a.STYL", "text/css"),
+      ("a.CSV", "text/csv"),
+      ("a.HTML", "text/html"),
+      ("a.ICO", "image/vnd.microsoft.icon"),
+      ("a.JSON", "application/json"),
+      ("a.jsonld", "application/ld+json"),
+      ("a.JSONLD", "application/ld+json"),
+      ("a.MP4", "video/mp4"),
+      ("a.RTF", "application/rtf"),
+      ("a.SVG", "image/svg+xml"),
+      ("a.TXT", "text/plain"),
+      ("a.BIN", "application/octet-stream"),
+    ] {
+      assert_eq!(
+        MimeType::parse_from_uri_with_fallback(uri, MimeType::OctetStream).to_string(),
+        expected,
+        "mismatch for `{uri}`"
+      );
+    }
+
+    // 7-byte and non-ASCII extensions must not match earlier dots or ASCII extensions.
+    for uri in [
+      "foo.js.1234567",
+      "a.jsonld2",
+      "a.1234567",
+      "a.\u{00E9}s",
+      "a.c\u{00A0}s",
+    ] {
+      assert_eq!(
+        MimeType::parse_from_uri_with_fallback(uri, MimeType::OctetStream).to_string(),
+        "application/octet-stream",
+        "unexpected match for `{uri}`"
+      );
+    }
   }
 }
